@@ -1,5 +1,5 @@
 """
-ResearchScribe — Multi-Agent Research System (Streamlit UI)
+ResearchScribe — Multi-Agent Research System
 
 # OnRender Link:
 https://multi-agent-research-system-using-28d2.onrender.com/
@@ -15,6 +15,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 import streamlit as st
 
@@ -39,6 +40,22 @@ from auth import (
     require_login,
     save_user_history,
 )
+# pyrefly: ignore [missing-import]
+from res_with_img import (
+    build_markdown_report,
+    build_pdf_report,
+    extract_sources,
+    fetch_relevant_images,
+)
+
+# pyrefly: ignore [missing-import]
+from rag_assistant import (
+    RagIndex,
+    answer_question,
+    build_index,
+    build_index_from_text,
+    missing_keys,
+)
 
 APP_NAME = "ResearchScribe"
 
@@ -47,6 +64,7 @@ STEPS = [
     ("02", "Reading Agent", "Scrapes & extracts deep content"),
     ("03", "Writer Chain", "Drafts the full research report"),
     ("04", "Critic Chain", "Reviews & scores the report"),
+    ("05", "Image Curation", "Fetches & verifies relevant images"),
 ]
 
 # Shown only if the model can't generate suggestions (rate limit, bad output, ...)
@@ -229,6 +247,14 @@ header[data-testid="stHeader"] {background: transparent !important;}
 }
 .stDownloadButton button p {color: var(--accent) !important; font-weight: 600;}
 .stDownloadButton button:hover {background: rgba(25,230,180,.1) !important;}
+[class*="st-key-card_"] [data-testid="stImage"] img {
+  border-radius: 10px; border: 1px solid var(--border);
+  max-height: 240px; object-fit: cover; background: var(--panel-2);
+}
+.img-caption {
+  font-size: .78rem; color: var(--muted) !important; line-height: 1.4;
+  margin: .35rem 0 .9rem 0; word-break: break-word;
+}
 
 .stApp [data-testid="stSidebar"] {background: var(--panel) !important; border-right: 1px solid var(--border);}
 .stApp [data-testid="stSidebar"] > div:first-child {height: 100vh !important; overflow: hidden !important;}
@@ -266,7 +292,7 @@ header[data-testid="stHeader"] {background: transparent !important;}
 }
 .st-key-newbtn button p {color: var(--accent) !important; font-weight: 600;}
 .st-key-newbtn button:hover {background: rgba(25,230,180,.1) !important;}
-.st-key-history {gap: .45rem !important; min-height: 0 !important; max-height: 24rem !important; overflow-x: hidden !important; overflow-y: auto !important; overscroll-behavior: contain; padding-right: .25rem; scrollbar-width: thin; scrollbar-color: var(--border) transparent; scrollbar-gutter: stable;}
+.st-key-history {gap: .45rem !important; min-height: 0 !important; max-height: 30rem !important; overflow-x: hidden !important; overflow-y: auto !important; overscroll-behavior: contain; padding-right: .25rem; scrollbar-width: thin; scrollbar-color: var(--border) transparent; scrollbar-gutter: stable;}
 .st-key-history::-webkit-scrollbar {width: 5px;}
 .st-key-history::-webkit-scrollbar-track {background: transparent;}
 .st-key-history::-webkit-scrollbar-thumb {background: var(--border); border-radius: 4px;}
@@ -332,6 +358,27 @@ header[data-testid="stHeader"] {background: transparent !important;}
 }
 [data-testid="stDialog"] [class*="st-key-dlg_confirm"] button p {color: #1a0508 !important; font-weight: 700;}
 [data-testid="stDialog"] [class*="st-key-dlg_confirm"] button:hover {filter: brightness(1.08);}
+
+/* ---------- RAG assistant ---------- */
+.rag-hint {color: var(--muted) !important; font-size: .92rem; line-height: 1.65; margin: .2rem 0 1rem 0;}
+.rag-stats {display: grid; grid-template-columns: repeat(4, 1fr); gap: .8rem; margin: .5rem 0 1.3rem 0;}
+.rag-stat {background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; padding: .8rem 1rem;}
+.rag-num {font-family: 'Syne', sans-serif; font-weight: 700; font-size: 1.7rem; line-height: 1.1; color: var(--accent);}
+.rag-lbl {font-family: 'JetBrains Mono', monospace; font-size: .66rem; letter-spacing: .16em; color: var(--muted) !important; margin-top: .25rem;}
+.rag-badge {
+  display: inline-block; font-family: 'JetBrains Mono', monospace; font-size: .66rem; letter-spacing: .1em;
+  padding: .15rem .55rem; border-radius: 6px; margin-bottom: .5rem;
+  border: 1px solid var(--border); color: var(--muted) !important;
+}
+.rag-badge.web {border-color: var(--accent-2); color: var(--accent-2) !important;}
+[data-testid="stChatMessage"] {
+  background: var(--panel-2) !important; border: 1px solid var(--border); border-radius: 12px;
+  padding: .8rem 1rem !important; margin-bottom: .6rem;
+}
+[data-testid="stChatInput"] {border: 1px solid var(--border) !important; border-radius: 12px !important; background: var(--panel-2) !important;}
+[data-testid="stChatInput"]:focus-within {border-color: var(--accent) !important;}
+[data-testid="stChatInput"] textarea {color: var(--text) !important;}
+@media (max-width: 700px) {.rag-stats {grid-template-columns: repeat(2, 1fr);}}
 
 .footer {
   text-align: center; margin-top: 3rem; font-family: 'JetBrains Mono', monospace;
@@ -644,9 +691,58 @@ def run_pipeline(topic: str, set_step) -> dict:
         set_step(i, "error")
         raise
 
+    # 5. Image curation (best-effort so the report is preserved if image lookup fails)
+    i = 4
+    set_step(i, "running")
+    t0 = time.perf_counter()
+    sources = extract_sources(state.get("search_result", ""), state.get("report", ""))
+    state["sources"] = sources
+    try:
+        state["images"] = fetch_relevant_images(topic, sources, max_images=6)
+        timings[i] = time.perf_counter() - t0
+        set_step(i, "done", timings[i])
+    except Exception as exc:  # noqa: BLE001
+        state["images"] = []
+        state["image_error"] = str(exc)
+        timings[i] = time.perf_counter() - t0
+        set_step(i, "error")
+
     state["total_time"] = time.perf_counter() - pipeline_started
     state["timings"] = [timings.get(k) for k in range(len(STEPS))]
     return state
+
+
+def render_image_gallery(images: list, topic: str) -> None:
+    """Render curated research images in a responsive 3-column grid."""
+    if not images:
+        return
+    st.markdown('<div class="fade-line" style="margin:1.6rem 0 1.2rem 0"></div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="card-label" style="border-bottom:none; padding-bottom:0; margin-bottom:.8rem;">'
+        "Related Images</div>",
+        unsafe_allow_html=True,
+    )
+    cols_per_row = min(3, len(images))
+    for start in range(0, len(images), cols_per_row):
+        cols = st.columns(cols_per_row, gap="medium")
+        for col, (idx, img) in zip(cols, enumerate(images[start : start + cols_per_row], start + 1)):
+            url = img.get("url", "")
+            if not url:
+                continue
+            desc = (img.get("description") or "").strip()
+            alt = desc or f"{topic} image {idx}"
+            origin = urlparse(url).netloc or "source"
+            src = img.get("source") or ""
+            source_link = src if isinstance(src, str) and src.startswith("http") else url
+            with col:
+                st.image(url, width="stretch", link=url, alt=alt)
+                caption_text = html.escape(desc) if desc else "Related visual"
+                st.markdown(
+                    f'<div class="img-caption">{caption_text}<br>'
+                    f'<a href="{html.escape(source_link, quote=True)}" target="_blank" '
+                    f'rel="noopener noreferrer">{html.escape(origin)}</a></div>',
+                    unsafe_allow_html=True,
+                )
 
 
 def use_example(text: str):
@@ -694,7 +790,7 @@ if "history" not in st.session_state:
 st.markdown(
     f"""<div class="eyebrow">Multi-Agent Research System</div>
 <div class="brand"><span class="b1">Research</span><span class="b2">Scribe</span></div>
-<p class="tagline">Four specialized AI agents collaborate — scraping, reading, writing, and critiquing — to deliver a polished research report on any topic.</p>
+<p class="tagline">Specialized AI agents collaborate — scraping, reading, writing, critiquing, and curating visuals — to deliver a polished research report with images on any topic.</p>
 <div class="fade-line"></div>""",
     unsafe_allow_html=True,
 )
@@ -760,33 +856,171 @@ if submitted and topic.strip():
 # ------------------------------------------------------------------ #
 # Results
 # ------------------------------------------------------------------ #
+
+@st.cache_data(show_spinner="Preparing PDF…", max_entries=10)
+def make_pdf(result: dict) -> bytes:
+    return build_pdf_report(result, include_critic=False)
+
+RAG_MAX_INDEXES = 3  # keep at most this many report indexes in memory per session
+
+
+def _show_rag_message(m: dict) -> None:
+    """Body of one chat message (answer text, visuals, and where it came from)."""
+    if m["role"] == "assistant" and m.get("source") == "web":
+        st.markdown('<span class="rag-badge web">🌐 NOT IN REPORT · ANSWERED FROM WEB SEARCH</span>', unsafe_allow_html=True)
+    st.markdown(m["content"])
+    for img_bytes, caption in m.get("images") or []:
+        st.image(img_bytes, caption=caption, width=360)
+    if m.get("pages"):
+        st.caption("📄 Report sources: " + " · ".join(m["pages"]))
+    if m.get("web_sources"):
+        links = "  \n".join(
+            f"[{i}] [{md_escape(s['title'])}]({s['url']})" for i, s in enumerate(m["web_sources"], 1)
+        )
+        with st.expander("Web sources"):
+            st.markdown(links)
+
+
+def render_rag_section(res: dict) -> None:
+    """Multimodal RAG Q&A over the current report (index once, then chat)."""
+    rid = res.get("id") or "current"
+    sessions = st.session_state.setdefault("rag_sessions", {})
+    state = sessions.get(rid)
+
+    with st.container(key="card_rag"):
+        st.markdown('<div class="card-label">Multimodal RAG Assistant</div>', unsafe_allow_html=True)
+
+        # ---------- one-time indexing ----------
+        if state is None:
+            setup = st.empty()  # cleared once indexing finishes (no st.rerun, so the tab stays put)
+            with setup.container():
+                st.markdown(
+                    '<p class="rag-hint">Index this report (text, tables and visuals) to ask follow-up questions. '
+                    "Answers come from the report first; if the report doesn't cover it, the assistant searches the web.</p>",
+                    unsafe_allow_html=True,
+                )
+                missing = missing_keys()
+                if missing:
+                    st.caption(f"⚠ Missing environment variable(s): {', '.join(missing)}")
+
+                btn_col, _ = st.columns([1, 4])
+                with btn_col:
+                    start = st.button("Start Index", type="primary", key=f"rag_start_{rid}")
+
+                if not start:
+                    return
+                bar = st.progress(0.0, text="Preparing report…")
+
+                def on_progress(frac: float, msg: str) -> None:
+                    bar.progress(min(max(frac, 0.0), 1.0), text=msg)
+
+                try:
+                    try:
+                        pdf_bytes = make_pdf(res)
+                    except Exception:  # noqa: BLE001 - PDF failed -> index the Markdown text instead
+                        pdf_bytes = None
+                    if pdf_bytes:
+                        idx = build_index(pdf_bytes, res["topic"], on_progress)
+                    else:
+                        idx = build_index_from_text(res["report"], res["topic"], on_progress)
+                except Exception as e:  # noqa: BLE001
+                    bar.empty()
+                    st.error(f"Indexing failed: {e}")
+                    return
+            sessions[rid] = {"index": idx, "messages": []}
+            while len(sessions) > RAG_MAX_INDEXES:
+                sessions.pop(next(iter(sessions)))
+            state = sessions[rid]
+            setup.empty()  # remove the Start Index button; fall through to stats + chat
+
+        # ---------- index stats ----------
+        idx: RagIndex = state["index"]
+        s = idx.stats
+        tiles = "".join(
+            f'<div class="rag-stat"><div class="rag-num">{v}</div><div class="rag-lbl">{label}</div></div>'
+            for label, v in (
+                ("TOTAL CHUNKS", s["chunks"]),
+                ("TEXT CHUNKS", s["text"]),
+                ("TABLES", s["tables"]),
+                ("VISUALS", s["visuals"]),
+            )
+        )
+        st.markdown(f'<div class="rag-stats">{tiles}</div>', unsafe_allow_html=True)
+        if idx.skipped_visuals:
+            st.caption(f"{idx.skipped_visuals} visual(s) could not be described and were skipped.")
+
+        # ---------- chat ----------
+        msgs = state["messages"]
+        chat_box = st.container()  # messages render above the input box
+        prompt = st.chat_input("Ask a follow-up question about this report…", key=f"rag_input_{rid}")
+
+        with chat_box:
+            if not msgs and not prompt:
+                st.caption("Ask anything about the report — if it isn't covered there, I'll search the web.")
+            for m in msgs:
+                with st.chat_message(m["role"]):
+                    _show_rag_message(m)
+
+            if prompt:
+                user_msg = {"role": "user", "content": prompt}
+                with st.chat_message("user"):
+                    st.markdown(prompt)
+                with st.chat_message("assistant"):
+                    with st.spinner("Searching the report…"):
+                        try:
+                            out = answer_question(idx, prompt, msgs)
+                        except Exception as e:  # noqa: BLE001
+                            out = {"answer": f"⚠ Something went wrong: {e}", "source": "none"}
+                    bot_msg = {"role": "assistant", "content": out["answer"], **{k: v for k, v in out.items() if k != "answer"}}
+                    _show_rag_message(bot_msg)
+                msgs.extend([user_msg, bot_msg])
+
+
 res = st.session_state.result
 if res:
+    images = res.get("images") or []
     st.markdown('<div class="fade-line" style="margin-top:2.5rem"></div>', unsafe_allow_html=True)
     st.markdown('<h2 class="section-title">Results</h2>', unsafe_allow_html=True)
     st.markdown(
         f'<div class="meta">⏱ {res["total_time"]:.1f}s total &nbsp;·&nbsp; '
-        f'📝 {len(res["report"].split()):,} words &nbsp;·&nbsp; 🧭 {res["topic"]}</div>',
+        f'📝 {len(res["report"].split()):,} words &nbsp;·&nbsp; '
+        f'🖼️ {len(images)} image{"s" if len(images) != 1 else ""} &nbsp;·&nbsp; '
+        f'🧭 {html.escape(res["topic"])}</div>',
         unsafe_allow_html=True,
     )
 
-    report_tab, search_tab, scraped_tab, critic_tab = st.tabs([
+    report_tab, search_tab, scraped_tab, critic_tab, rag_tab = st.tabs([
         "📝 Final Research Report",
         "🔍 Search Results (raw)",
         "📄 Scraped Content (raw)",
         "🧐 Critic Review",
+        "💬 Ask the Report (RAG)",
     ])
 
     with report_tab:
         with st.container(key="card_report"):
             st.markdown('<div class="card-label">Final Research Report</div>', unsafe_allow_html=True)
             st.markdown(res["report"])
-            st.download_button(
-                "⬇ Download report (.md)",
-                data=res["report"],
-                file_name=f"report_{res['topic'][:30].strip().replace(' ', '_')}.md",
-                mime="text/markdown",
-            )
+            render_image_gallery(images, res["topic"])
+            if not images and res.get("image_error"):
+                st.caption("Images could not be retrieved for this run.")
+            elif not images and "images" in res:
+                st.caption("No verified images were found for this topic.")
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", res["topic"][:30].strip()).strip("_") or "report"
+
+            dl_pdf, _ = st.columns([1, 4])
+            with dl_pdf:
+                try:
+                    st.download_button(
+                        "⬇ Download (.pdf)",
+                        data=make_pdf(res),
+                        file_name=f"report_{slug}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True,
+                        key=f"dl_pdf_{res.get('id', slug)}",
+                    )
+                except Exception as e:
+                    st.caption(f"PDF export unavailable: {e}")
 
     with search_tab:
         with st.container(key="card_search"):
@@ -802,6 +1036,11 @@ if res:
         with st.container(key="card_critic"):
             st.markdown('<div class="card-label">Critic Review</div>', unsafe_allow_html=True)
             st.markdown(res["feedback"])
+
+    with rag_tab:  # 5th tab: Multimodal RAG Q&A assistant
+        render_rag_section(res)
+
+# ------------------------------------------------------------------ #
 # Sidebar — account and history
 # ------------------------------------------------------------------ #
 with st.sidebar:
