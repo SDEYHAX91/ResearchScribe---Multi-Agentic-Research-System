@@ -22,3 +22,5 @@ langchain-tavily>=0.2.18
 langchain-community>=0.4.2
 sentence-transformers>=6.3.0
 torchvision>=0.29.2
+markdown>=3.11.4
+xhtml2pdf>=0.2.29
