@@ -46,7 +46,7 @@ DB = Path(os.getenv("AUTH_DB_PATH") or Path(__file__).with_name("users.db"))
 PBKDF2_ROUNDS = 200_000  # must match the hashes already stored in the users table
 EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 MIN_PASSWORD = 8
-MAX_PASSWORD = 128  # PBKDF2 cost grows with input size; cap it
+MAX_PASSWORD = 128  
 MAX_NAME = 80
 MAX_EMAIL = 254
 
@@ -82,8 +82,7 @@ def _http() -> requests.Session:
     """One reusable HTTP session (keeps the TLS connection alive between Streamlit reruns)."""
     s = requests.Session()
     s.headers.update(
-        {"Authorization": f"Bearer {TURSO_TOKEN}", "Content-Type": "application/json"}
-    )
+        {"Authorization": f"Bearer {TURSO_TOKEN}", "Content-Type": "application/json"})
     return s
 
 
@@ -114,8 +113,7 @@ def _turso_execute(sql: str, args: tuple = ()) -> list[tuple]:
     payload = {
         "requests": [
             {"type": "execute", "stmt": {"sql": sql, "args": [_to_arg(a) for a in args]}},
-            {"type": "close"},
-        ]
+            {"type": "close"},]
     }
     resp = _http().post(f"{_TURSO_HTTP}/v2/pipeline", json=payload, timeout=15)
     resp.raise_for_status()
@@ -130,6 +128,7 @@ def _turso_execute(sql: str, args: tuple = ()) -> list[tuple]:
 
     result = first["response"]["result"]
     return [tuple(_from_cell(c) for c in row) for row in result["rows"]]
+
 
 
 def _sqlite_execute(sql: str, args: tuple = ()) -> list[tuple]:
@@ -193,6 +192,7 @@ def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
     return salt, hashed
 
 
+
 def create_user(name: str, email: str, password: str) -> bool:
     salt, hashed = hash_password(password)
     try:
@@ -237,7 +237,6 @@ def logout() -> None:
     st.session_state.clear()
 
 
-# st.dialog needs Streamlit >= 1.37 (older versions: experimental_dialog)
 _dialog = getattr(st, "dialog", None) or st.experimental_dialog
 
 
@@ -427,6 +426,7 @@ def _render_auth_page(app_name: str) -> None:
                             st.error("An account with this email already exists.")
 
 
+
 def require_login(app_name: str = "ResearchScribe") -> dict:
     """Gate for the whole app. Returns the logged-in user, or shows the auth page and halts the script."""
     try:
@@ -439,6 +439,7 @@ def require_login(app_name: str = "ResearchScribe") -> dict:
         return user
     _render_auth_page(app_name)
     st.stop()
+
 
 
 def render_account_sidebar() -> None:
