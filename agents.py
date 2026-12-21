@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# search -> Ministral 14B 2512 (Mistral), or GPT-OSS-20B (Groq)
+# search -> GPT-OSS-20B (Groq), or Qwen3.8-27B (Groq)
 # reader -> GPT-OSS-120B (Groq), or GPT-OSS-20B (Groq)
 # writer -> GPT-OSS-120B (OpenRouter), or GPT-OSS-20B (OpenRouter)
 # critic -> Command A Plus 05-2026 (Cohere)
