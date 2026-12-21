@@ -23,6 +23,7 @@ import base64
 import io
 import os
 import re
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable, Optional
@@ -30,6 +31,7 @@ try:
     import pymupdf as fitz  # PyMuPDF >= 1.24.3
 except ImportError:  # older install
     import fitz
+import numpy as np
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.messages import HumanMessage
@@ -51,6 +53,13 @@ COHERE_EMBED_BATCH = 96              # Cohere accepts at most 96 texts per embed
 
 CHUNK_SIZE = 900
 CHUNK_OVERLAP = 150
+
+# Semantic chunking (see "Semantic chunking" section below)
+SEMANTIC_BREAKPOINT_PERCENTILE = 85   # sentence-to-sentence distances above this percentile become cuts
+SEMANTIC_BUFFER = 1                   # neighbouring sentences blended into each sentence's embedding
+MIN_SENTENCES_FOR_SEMANTIC = 6        # below this, fall back to the recursive splitter
+MIN_CHUNK_CHARS = 350                 # smaller chunks are merged into their most similar neighbour
+MAX_CHUNK_CHARS = 1400                # larger chunks are re-split at their biggest topic shift
 TOP_K = 6
 MAX_VISUALS_INDEXED = 10      # cap VLM calls per report
 MAX_VISUALS_IN_ANSWER = 3     # images sent to the VLM per question
@@ -227,10 +236,274 @@ def _summarize_visual(vlm, jpeg: bytes, page: int, topic: str) -> str:
     return _clean(_to_text(vlm.invoke([msg]).content))
 
 
-def _finish_index(topic, text_docs, table_docs, visual_docs, images, pages, skipped, progress) -> RagIndex:
-    _report(progress, 0.86, "Chunking and embedding…")
-    splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
-    text_chunks = splitter.split_documents(text_docs)
+# ------------------------------------------------------------------ #
+# Semantic chunking
+#
+#   1. Structure   - headings are detected (font size / bold in the PDF, "#" in Markdown), so a
+#                    section heading always starts a new chunk and stays with its first sentence;
+#                    page numbers and repeated headers/footers are dropped.
+#   2. Semantics   - text is split into sentences; each is embedded together with its neighbours,
+#                    and a chunk boundary is placed wherever consecutive sentences drift apart
+#                    (cosine distance above a percentile threshold).
+#   3. Size limits - oversized chunks are re-split at their largest internal topic shift;
+#                    tiny chunks are merged into the more similar neighbour (section
+#                    boundaries are only crossed for very small chunks).
+#   Falls back to the recursive character splitter if there is too little text or embedding fails.
+# ------------------------------------------------------------------ #
+@dataclass
+class _Unit:
+    """One text block (paragraph / heading) with the style info needed to spot headings."""
+    text: str
+    page: int
+    size: float = 0.0
+    bold: float = 0.0
+    is_heading: bool = False
+
+
+@dataclass
+class _Sent:
+    text: str
+    page: int
+    section: str
+    is_heading: bool = False
+
+
+_PAGE_NUM = re.compile(r"^\s*(page\s*)?\d+(\s*(/|of)\s*\d+)?\s*$", re.IGNORECASE)
+_SENT_SPLIT = re.compile(r'(?<=[.!?])\s+(?=[A-Z0-9"\u201c(\[])')
+_BULLET = re.compile(r"^\s*([\u2022\u25cf\u25e6*\-\u2013]|\d+[.)])\s+")
+
+
+def _join_lines(parts: list) -> str:
+    out = ""
+    for p in parts:
+        if not out:
+            out = p
+        elif out.endswith("-") and p[:1].islower():  
+            out = out[:-1] + p
+        else:
+            out += " " + p
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def _pdf_units(page, pno: int) -> list:
+    """Text blocks of a PDF page, in reading order, with average font size and bold share."""
+    units = []
+    for block in page.get_text("dict", sort=True)["blocks"]:
+        if block.get("type") != 0:
+            continue
+        parts, size_sum, bold_chars, total = [], 0.0, 0, 0
+        for line in block["lines"]:
+            line_text = "".join(sp["text"] for sp in line["spans"]).strip()
+            if line_text:
+                parts.append(line_text)
+            for sp in line["spans"]:
+                n = len(sp["text"].strip())
+                if not n:
+                    continue
+                total += n
+                size_sum += sp["size"] * n
+                if (sp["flags"] & 16) or "bold" in sp["font"].lower():
+                    bold_chars += n
+        text = _join_lines(parts)
+        if text and total:
+            units.append(_Unit(text, pno, size_sum / total, bold_chars / total))
+    return units
+
+
+def _drop_noise(units: list, n_pages: int) -> list:
+    """Remove page numbers and short lines repeated on most pages (running headers/footers)."""
+    pages_by_text = defaultdict(set)
+    for u in units:
+        pages_by_text[u.text.lower()].add(u.page)
+    min_pages = max(3, int(0.6 * n_pages))
+    kept = []
+    for u in units:
+        if _PAGE_NUM.match(u.text):
+            continue
+        if n_pages >= 4 and len(u.text) <= 80 and len(pages_by_text[u.text.lower()]) >= min_pages:
+            continue
+        kept.append(u)
+    return kept
+
+
+def _mark_headings(units: list) -> None:
+    """Short, standalone blocks that are larger or bolder than the body text are headings."""
+    if not units:
+        return
+    weights = Counter()
+    for u in units:
+        weights[round(u.size)] += len(u.text)
+    body = weights.most_common(1)[0][0] or 1
+    for u in units:
+        short = (
+            len(u.text.split()) <= 14
+            and len(u.text) <= 120
+            and not u.text.rstrip().endswith((".", "!", "?", ",", ";"))
+            and not _BULLET.match(u.text)
+        )
+        bigger = u.size >= body * 1.12
+        bold = u.bold >= 0.8 and u.size >= body * 0.98
+        u.is_heading = short and (bigger or bold)
+
+
+def _markdown_units(md: str) -> list:
+    """Units from a Markdown report: '#' lines are headings, list items stand alone."""
+    units, para = [], []
+
+    def flush():
+        if para:
+            units.append(_Unit(_join_lines(para), 1))
+            para.clear()
+
+    for line in md.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            flush()
+        elif stripped.startswith("#"):
+            flush()
+            units.append(_Unit(stripped.lstrip("#").strip(), 1, is_heading=True))
+        elif _BULLET.match(stripped):
+            flush()
+            units.append(_Unit(stripped, 1))
+        else:
+            para.append(stripped)
+    flush()
+    return [u for u in units if u.text]
+
+
+
+def _to_sentences(units: list) -> list:
+    sents, section = [], ""
+    for u in units:
+        if u.is_heading:
+            section = u.text
+            sents.append(_Sent(u.text, u.page, section, True))
+            continue
+        for part in _SENT_SPLIT.split(u.text):
+            part = part.strip()
+            if part:
+                sents.append(_Sent(part, u.page, section))
+    return sents
+
+
+
+def _sentence_distances(sents: list) -> np.ndarray:
+    """Cosine distance between each sentence (blended with its neighbours) and the next one."""
+    b = SEMANTIC_BUFFER
+    windows = [" ".join(x.text for x in sents[max(0, i - b): i + b + 1]) for i in range(len(sents))]
+    vecs = np.asarray(_embeddings().embed_documents(windows), dtype=float)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12
+    return 1.0 - np.sum(vecs[:-1] * vecs[1:], axis=1)
+
+
+
+def _recursive_chunks(units: list) -> list:
+    """Plain size-based splitting (fallback)."""
+    by_page = defaultdict(list)
+    for u in units:
+        by_page[u.page].append(u.text)
+    docs = [
+        Document(page_content="\n\n".join(texts), metadata={"page": p, "modality": "text"})
+        for p, texts in sorted(by_page.items())
+    ]
+    return RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP).split_documents(docs)
+
+
+
+def semantic_chunk(units: list) -> tuple:
+    """Return (list[Document], method) where method is "semantic" or "recursive"."""
+    sents = _to_sentences(units)
+    n = len(sents)
+    if n < MIN_SENTENCES_FOR_SEMANTIC:
+        return _recursive_chunks(units), "recursive"
+    try:
+        dist = _sentence_distances(sents)
+    except Exception:  # noqa: BLE001 - embedding API error etc.
+        return _recursive_chunks(units), "recursive"
+
+
+    
+    is_h = np.array([x.is_heading for x in sents])
+    forced_join = is_h[:-1]                    # never cut right after a heading
+    hard_cut = is_h[1:] & ~is_h[:-1]           # always cut before a new section heading
+    soft = dist[~forced_join & ~hard_cut]
+    threshold = np.percentile(soft, SEMANTIC_BREAKPOINT_PERCENTILE) if soft.size else np.inf
+    cut = hard_cut | ((dist > threshold) & ~forced_join)
+    d = dist.copy()
+    d[forced_join] = -1.0                      # least attractive place to split a big chunk
+    d[hard_cut] = np.inf                       # always a boundary when merging decisions are made
+    lens = np.cumsum([0] + [len(x.text) + 1 for x in sents])
+
+    
+    def chars(lo, hi):
+        return int(lens[hi + 1] - lens[lo])
+
+    
+    chunks, start = [], 0
+    for i in range(n - 1):
+        if cut[i]:
+            chunks.append((start, i))
+            start = i + 1
+    chunks.append((start, n - 1))
+
+    # --- split oversized chunks at their largest internal topic shift ---
+    def split(lo, hi):
+        if chars(lo, hi) <= MAX_CHUNK_CHARS or hi == lo:
+            return [(lo, hi)]
+        if hi - lo == 1 and sents[lo].is_heading:   # keep heading with its only sentence
+            return [(lo, hi)]
+        k = max(range(lo, hi), key=lambda j: d[j])
+        if d[k] < 0:
+            k = (lo + hi) // 2
+        return split(lo, k) + split(k + 1, hi)
+
+    chunks = [piece for lo, hi in chunks for piece in split(lo, hi)]
+
+    # --- merge undersized chunks into the most similar neighbour ---
+    merged = True
+    while merged and len(chunks) > 1:
+        merged = False
+        for idx, (lo, hi) in enumerate(chunks):
+            if chars(lo, hi) >= MIN_CHUNK_CHARS:
+                continue
+            options = []
+            if idx > 0:
+                options.append((d[lo - 1], idx - 1, idx))
+            if idx < len(chunks) - 1:
+                options.append((d[hi], idx, idx + 1))
+            options = [o for o in options if chars(chunks[o[1]][0], chunks[o[2]][1]) <= MAX_CHUNK_CHARS]
+            if chars(lo, hi) >= MIN_CHUNK_CHARS // 2:  # only truly tiny chunks may cross a section heading
+                options = [o for o in options if not np.isinf(o[0])]
+            if not options:
+                continue
+            _, a, b = min(options)
+            chunks[a: b + 1] = [(chunks[a][0], chunks[b][1])]
+            merged = True
+            break
+
+    # --- build documents (a single giant sentence still gets a size-based split) ---
+    fallback_splitter = RecursiveCharacterTextSplitter(chunk_size=MAX_CHUNK_CHARS, chunk_overlap=100)
+    docs = []
+    for lo, hi in chunks:
+        text = "".join(x.text + ("\n" if x.is_heading else " ") for x in sents[lo: hi + 1]).strip()
+        meta = {
+            "page": sents[lo].page,
+            "page_end": sents[hi].page,
+            "section": sents[lo].section,
+            "modality": "text",
+        }
+        if len(text) > MAX_CHUNK_CHARS * 1.5:
+            docs.extend(Document(page_content=t, metadata=dict(meta)) for t in fallback_splitter.split_text(text))
+        else:
+            docs.append(Document(page_content=text, metadata=meta))
+    return docs, "semantic"
+
+
+
+def _finish_index(topic, units, table_docs, visual_docs, images, pages, skipped, progress) -> RagIndex:
+    _report(progress, 0.86, "Semantic chunking…")
+    text_chunks, chunking = semantic_chunk(units)
+    _report(progress, 0.94, "Embedding chunks…")
     all_docs = text_chunks + table_docs + visual_docs
     if not all_docs:
         raise ValueError("The report has no indexable content.")
@@ -250,14 +523,15 @@ def _finish_index(topic, text_docs, table_docs, visual_docs, images, pages, skip
             "tables": len(table_docs),
             "visuals": len(visual_docs),
             "pages": pages,
-        },
-    )
+            "chunking": chunking,
+        },)
+
 
 
 def build_index(pdf_bytes: bytes, topic: str, progress: Progress = None) -> RagIndex:
     """Extract text, tables and visuals from the report PDF and index them."""
     _report(progress, 0.02, "Reading the report PDF…")
-    text_docs, table_docs, raw_visuals = [], [], []
+    units, table_docs, raw_visuals = [], [], []
     seen_xrefs: set = set()
 
     pdf = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -266,9 +540,7 @@ def build_index(pdf_bytes: bytes, topic: str, progress: Progress = None) -> RagI
         for i, page in enumerate(pdf):
             pno = i + 1
 
-            text = page.get_text("text").strip()
-            if text:
-                text_docs.append(Document(page_content=text, metadata={"page": pno, "modality": "text"}))
+            units.extend(_pdf_units(page, pno))
 
             try:
                 for t_no, table in enumerate(page.find_tables().tables, start=1):
@@ -280,7 +552,7 @@ def build_index(pdf_bytes: bytes, topic: str, progress: Progress = None) -> RagI
                                 metadata={"page": pno, "modality": "table", "table_number": t_no},
                             )
                         )
-            except Exception:  # noqa: BLE001 - table detection is best-effort
+            except Exception:  
                 pass
 
             for info in page.get_images(full=True):
@@ -290,7 +562,7 @@ def build_index(pdf_bytes: bytes, topic: str, progress: Progress = None) -> RagI
                 seen_xrefs.add(xref)
                 try:
                     jpeg = _prepare_image(pdf.extract_image(xref)["image"])
-                except Exception:  # noqa: BLE001
+                except Exception:  
                     jpeg = None
                 if jpeg:
                     raw_visuals.append((pno, xref, jpeg))
@@ -298,6 +570,8 @@ def build_index(pdf_bytes: bytes, topic: str, progress: Progress = None) -> RagI
             _report(progress, 0.05 + 0.25 * (i + 1) / max(n_pages, 1), f"Extracting page {pno} of {n_pages}…")
     finally:
         pdf.close()
+    units = _drop_noise(units, n_pages)
+    _mark_headings(units)
 
     # Visuals -> VLM text summaries (the originals are kept for answering/display)
     raw_visuals = raw_visuals[:MAX_VISUALS_INDEXED]
@@ -308,7 +582,7 @@ def build_index(pdf_bytes: bytes, topic: str, progress: Progress = None) -> RagI
             _report(progress, 0.30 + 0.55 * (j - 1) / len(raw_visuals), f"Describing visual {j} of {len(raw_visuals)}…")
             try:
                 summary = _summarize_visual(vlm, jpeg, pno, topic)
-            except Exception:  # noqa: BLE001
+            except Exception:  
                 summary = ""
             if not summary:
                 skipped += 1
@@ -319,18 +593,15 @@ def build_index(pdf_bytes: bytes, topic: str, progress: Progress = None) -> RagI
                 Document(
                     page_content=summary,
                     metadata={"page": pno, "modality": "visual", "image_id": image_id},
-                )
-            )
+                ))
+    return _finish_index(topic, units, table_docs, visual_docs, images, n_pages, skipped, progress)
 
-    return _finish_index(topic, text_docs, table_docs, visual_docs, images, n_pages, skipped, progress)
 
 
 def build_index_from_text(report_markdown: str, topic: str, progress: Progress = None) -> RagIndex:
     """Fallback when the PDF can't be generated: index the Markdown report as text only."""
     _report(progress, 0.2, "Reading the report text…")
-    docs = [Document(page_content=report_markdown, metadata={"page": 1, "modality": "text"})]
-    return _finish_index(topic, docs, [], [], {}, 1, 0, progress)
-
+    return _finish_index(topic, _markdown_units(report_markdown), [], [], {}, 1, 0, progress)
 
 # ------------------------------------------------------------------ #
 # Question answering
@@ -341,6 +612,7 @@ def _format_history(history: list, limit: int = 6) -> str:
         who = "User" if m["role"] == "user" else "Assistant"
         lines.append(f"{who}: {m['content'][:600]}")
     return "\n".join(lines)
+
 
 
 def _standalone_question(question: str, history: list, topic: str) -> str:
@@ -360,11 +632,15 @@ def _standalone_question(question: str, history: list, topic: str) -> str:
         return question
 
 
+
 def _format_context(docs: list) -> str:
     return "\n\n".join(
-        f"[Page {d.metadata.get('page')} | {str(d.metadata.get('modality')).upper()}]\n{d.page_content}"
+        f"[Page {d.metadata.get('page')} | {str(d.metadata.get('modality')).upper()}"
+        + (f" | {d.metadata['section']}" if d.metadata.get("section") else "")
+        + f"]\n{d.page_content}"
         for d in docs
     )
+
 
 
 def _report_instructions(topic: str) -> str:
@@ -379,6 +655,7 @@ def _report_instructions(topic: str) -> str:
     )
 
 
+
 def _ask_from_report(index: RagIndex, question: str, context: str, image_ids: list, history: list) -> str:
     convo = _format_history(history)
     body = (
@@ -386,14 +663,13 @@ def _ask_from_report(index: RagIndex, question: str, context: str, image_ids: li
         + f"REPORT EXCERPTS:\n{context}\n\nQUESTION:\n{question}"
     )
     instructions = _report_instructions(index.topic)
-
     if image_ids:  # visual evidence retrieved -> VLM sees the original images
         content = [{"type": "text", "text": f"{instructions}\n\n{body}\n\nThe attached images are the retrieved report visuals."}]
         for image_id in image_ids:
             content.append({"type": "image_url", "image_url": {"url": _data_uri(index.images[image_id])}})
         return _clean(_to_text(_vlm().invoke([HumanMessage(content=content)]).content))
-
     return _generate([("system", instructions), ("human", body)])
+
 
 
 def _web_search(query: str) -> list:
@@ -402,14 +678,13 @@ def _web_search(query: str) -> list:
     results = []
     for it in items:
         if isinstance(it, dict) and it.get("url"):
-            results.append(
-                {
+            results.append({
                     "title": (it.get("title") or it["url"]).strip(),
                     "url": it["url"],
                     "content": (it.get("content") or "").strip()[:1200],
-                }
-            )
+                })
     return results
+
 
 
 def _answer_from_web(index: RagIndex, question: str, results: list) -> str:
@@ -422,6 +697,7 @@ def _answer_from_web(index: RagIndex, question: str, results: list) -> str:
     )
     human = f"WEB SEARCH RESULTS:\n{sources}\n\nQUESTION:\n{question}"
     return _generate([("system", system), ("human", human)])
+
 
 
 def answer_question(index: RagIndex, question: str, history: Optional[list] = None) -> dict:
@@ -443,7 +719,7 @@ def answer_question(index: RagIndex, question: str, history: Optional[list] = No
     image_ids = image_ids[:MAX_VISUALS_IN_ANSWER]
 
     answer = _ask_from_report(index, standalone, _format_context(docs), image_ids, history)
-    if not answer.strip():  # e.g. empty VLM reply: surface an error instead of silently going to the web
+    if not answer.strip():  # if empty VLM reply: surface an error instead of silently going to the web
         raise RuntimeError("The model returned an empty answer. Please try again.")
 
     if answer and not _is_not_found(answer):
@@ -455,11 +731,10 @@ def answer_question(index: RagIndex, question: str, history: Optional[list] = No
             "images": [(index.images[i], f"Report visual · page {i.split('_')[0][1:]}") for i in image_ids],
             "web_sources": [],
         }
-
-    # ---- Not in the report -> web search ----
+    # ---- IF Not in the report -> web search ----
     try:
         results = _web_search(standalone)
-    except Exception as exc:  # noqa: BLE001 - missing key, network, quota...
+    except Exception as exc:  
         return {
             "answer": f"I couldn't find that in the report, and web search is unavailable right now ({exc}).",
             "source": "none", "pages": [], "images": [], "web_sources": [],
