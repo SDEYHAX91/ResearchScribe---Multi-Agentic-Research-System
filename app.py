@@ -916,7 +916,7 @@ def render_rag_section(res: dict) -> None:
                 try:
                     try:
                         pdf_bytes = make_pdf(res)
-                    except Exception:  PDF failed -> index the Markdown text instead
+                    except Exception:  #PDF failed -> index the Markdown text instead
                         pdf_bytes = None
                     if pdf_bytes:
                         idx = build_index(pdf_bytes, res["topic"], on_progress)
