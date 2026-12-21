@@ -455,7 +455,7 @@ def load_history() -> list:
     user_id = int(st.session_state.user["id"])
     try:
         saved = load_user_history(user_id)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc: 
         st.warning(f"Could not load history from the database: {exc}")
         saved = None
 
@@ -477,7 +477,7 @@ def load_history() -> list:
         try:
             save_user_history(user_id, data[:MAX_HISTORY])
             data = data[:MAX_HISTORY]
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  
             st.warning(f"Could not migrate this account's existing history: {exc}")
     return data
 
@@ -485,7 +485,7 @@ def load_history() -> list:
 def save_history(history: list) -> None:
     try:
         save_user_history(int(st.session_state.user["id"]), history[:MAX_HISTORY])
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  
         # Preserve a local recovery copy where possible, but make the failed
         # database save visible so users know it will not survive a Render restart.
         try:
@@ -536,7 +536,6 @@ def new_research() -> None:
     st.session_state.topic_input = ""
 
 
-# st.dialog needs Streamlit >= 1.37 (older versions: experimental_dialog)
 _dialog = getattr(st, "dialog", None) or st.experimental_dialog
 
 
@@ -691,7 +690,7 @@ def run_pipeline(topic: str, set_step) -> dict:
         set_step(i, "error")
         raise
 
-    # 5. Image curation (best-effort so the report is preserved if image lookup fails)
+    # 5. Image curation 
     i = 4
     set_step(i, "running")
     t0 = time.perf_counter()
@@ -701,7 +700,7 @@ def run_pipeline(topic: str, set_step) -> dict:
         state["images"] = fetch_relevant_images(topic, sources, max_images=6)
         timings[i] = time.perf_counter() - t0
         set_step(i, "done", timings[i])
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  
         state["images"] = []
         state["image_error"] = str(exc)
         timings[i] = time.perf_counter() - t0
@@ -917,7 +916,7 @@ def render_rag_section(res: dict) -> None:
                 try:
                     try:
                         pdf_bytes = make_pdf(res)
-                    except Exception:  # noqa: BLE001 - PDF failed -> index the Markdown text instead
+                    except Exception:  PDF failed -> index the Markdown text instead
                         pdf_bytes = None
                     if pdf_bytes:
                         idx = build_index(pdf_bytes, res["topic"], on_progress)
@@ -969,7 +968,7 @@ def render_rag_section(res: dict) -> None:
                     with st.spinner("Searching the report…"):
                         try:
                             out = answer_question(idx, prompt, msgs)
-                        except Exception as e:  # noqa: BLE001
+                        except Exception as e:  
                             out = {"answer": f"⚠ Something went wrong: {e}", "source": "none"}
                     bot_msg = {"role": "assistant", "content": out["answer"], **{k: v for k, v in out.items() if k != "answer"}}
                     _show_rag_message(bot_msg)
