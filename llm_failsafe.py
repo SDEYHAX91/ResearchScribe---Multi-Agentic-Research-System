@@ -34,7 +34,6 @@ if not logger.handlers:
 # env: list of "any-of" groups - every group needs at least one variable set.
 PROVIDERS: Dict[str, Dict[str, Any]] = {
     "groq": {"env": [["GROQ_API_KEY"]], "pkg": "langchain-groq"},
-    "mistralai": {"env": [["MISTRAL_API_KEY"]], "pkg": "langchain-mistralai"},
     "openrouter": {"env": [["OPENROUTER_API_KEY"]], "pkg": "langchain-openrouter"},
     "cohere": {"env": [["COHERE_API_KEY"]], "pkg": "langchain-cohere"},
 }
@@ -54,7 +53,6 @@ class ModelSpec:
 # Order = priority. The first usable model is always tried first, so the app
 # returns to the primary model as soon as its cooldown has expired.
 DEFAULT_CHAIN: List[ModelSpec] = [
-    ModelSpec("mistralai", "ministral-14b-2512"),
     ModelSpec("groq", "openai/gpt-oss-120b"),
     ModelSpec("openrouter", "openai/gpt-oss-120b"),
     ModelSpec("cohere", "command-a-plus-05-2026"),
@@ -66,8 +64,8 @@ DEFAULT_CHAIN: List[ModelSpec] = [
 # ------------------------------------------------------------------ #
 _MODELS_BY_NAME = {
     "gpt20_groq": ("groq", "openai/gpt-oss-20b"),
+    "qwen27_groq": ("groq", "qwen/qwen3.8-27b"),
     "gpt20_or": ("openrouter", "openai/gpt-oss-20b"),
-    "ministral": ("mistralai", "ministral-14b-2512"),
     "gpt120_groq": ("groq", "openai/gpt-oss-120b"),
     "gpt120_or": ("openrouter", "openai/gpt-oss-120b"),
     "commandaplus_cohere": ("cohere", "command-a-plus-05-2026"),
@@ -80,7 +78,7 @@ def _chain(*names: str) -> List[ModelSpec]:
 
 ROLE_CHAINS: Dict[str, List[ModelSpec]] = {
     # Preferred model first; later entries are used only if it fails.
-    "search": _chain("ministral", "gpt20_groq"),
+    "search": _chain("gpt20_groq", "qwen27_groq"),
     "reader": _chain("gpt120_groq", "gpt20_groq"),
     "writer": _chain("gpt120_or", "gpt20_or"),
     "critic": _chain("commandaplus_cohere"),
@@ -362,7 +360,7 @@ class _Registry:
                 except ImportError as exc:
                     self._mark_unavailable(spec, exc)
                     continue
-                except Exception as exc:  # noqa: BLE001 - any failure triggers fail-over
+                except Exception as exc:  #any failure triggers fail-over
                     self._on_failure(spec, exc, errors)
                     continue
                 self._on_success(spec)
