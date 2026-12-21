@@ -17,7 +17,6 @@ Models
     LLM : nvidia/nemotron-3.5-lightning-30b-a3b  (langchain-nvidia-ai-endpoints / NVIDIA_API_KEY)
     Web : Tavily                                 (TAVILY_API_KEY)
 """
-
 from __future__ import annotations
 
 import base64
@@ -27,17 +26,16 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable, Optional
-
 try:
     import pymupdf as fitz  # PyMuPDF >= 1.24.3
-except ImportError:  # older installs
+except ImportError:  # older install
     import fitz
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
 from langchain_core.messages import HumanMessage
 from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_cohere import CohereEmbeddings
 from langchain_tavily import TavilySearch
 from langchain_community.tools.tavily_search import TavilySearchResults
@@ -48,7 +46,8 @@ from PIL import Image
 # ------------------------------------------------------------------ #
 VISION_MODEL = "command-a-vision-07-2025"
 TEXT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+EMBEDDING_MODEL = "embed-v5.0-fast"   # Cohere Embed 5 Fast (uses COHERE_API_KEY)
+COHERE_EMBED_BATCH = 96              # Cohere accepts at most 96 texts per embed request
 
 CHUNK_SIZE = 900
 CHUNK_OVERLAP = 150
@@ -58,8 +57,7 @@ MAX_VISUALS_IN_ANSWER = 3     # images sent to the VLM per question
 MIN_IMAGE_SIDE = 120          # skip icons / logos / bullets
 WEB_RESULTS = 5
 NOT_FOUND = "NOT_FOUND"
-# Nemotron is a reasoning model: "thinking" tokens count against max_tokens, so the budget
-# must cover reasoning + answer. Override with the LLM_MAX_TOKENS env var if needed.
+
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "4096"))
 LLM_RETRY_MAX_TOKENS = LLM_MAX_TOKENS * 2
 
@@ -142,17 +140,25 @@ def _vlm():
     return ChatCohere(model=VISION_MODEL, temperature=0)
 
 
+class _BatchedCohereEmbeddings(Embeddings):
+    """Splits embed_documents() into <=96-text requests so large reports never hit Cohere's batch limit."""
+
+    def __init__(self, inner: Embeddings):
+        self._inner = inner
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for i in range(0, len(texts), COHERE_EMBED_BATCH):
+            vectors.extend(self._inner.embed_documents(texts[i : i + COHERE_EMBED_BATCH]))
+        return vectors
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._inner.embed_query(text)
+
+
 @lru_cache(maxsize=1)
 def _embeddings():
-    # Set RAG_EMBEDDINGS=cohere to avoid loading torch/sentence-transformers
-    # (useful on small hosts such as Render's free tier).
-    if os.getenv("RAG_EMBEDDINGS", "huggingface").lower() == "cohere":
-        return CohereEmbeddings(model="embed-english-v3.0")
-
-    return HuggingFaceEmbeddings(
-        model_name=EMBEDDING_MODEL,
-        encode_kwargs={"normalize_embeddings": True},
-    )
+    return _BatchedCohereEmbeddings(CohereEmbeddings(model=EMBEDDING_MODEL))
 
 
 def _tavily():
