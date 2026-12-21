@@ -310,7 +310,6 @@ def extract_sources(*texts: str) -> list:
 # --------------------------------------------------------------------------- #
 def research_with_images(topic: str, max_images: int = 6, save: bool = True) -> dict:
     """Runs the full research pipeline and attaches data images."""
-    # Imported here so the Streamlit app does not need pipeline.py to import this module.
     # pyrefly: ignore [missing-import]
     from pipeline import run_research_pipeline
 
@@ -433,7 +432,7 @@ def _embed_image(match) -> str:
         img.save(buf, "JPEG", quality=85)
         b64 = base64.b64encode(buf.getvalue()).decode()
         return f'<img src="data:image/jpeg;base64,{b64}" alt="{alt}" />'
-    except Exception:  # noqa: BLE001
+    except Exception:  
         return ""  # skip images that can't be downloaded
 
 
