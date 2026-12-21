@@ -1,212 +1,201 @@
 # 🔬 ResearchScribe — Multi-Agent Research System
 
-> Four specialized AI agents collaborate — **searching, scraping, writing, and critiquing** — to turn any topic into a polished, source-backed research report.
+ResearchScribe is a Streamlit research assistant that coordinates specialized AI agents to search the web, read a relevant source, write a structured report, and critique the result. It also curates related images and offers follow-up Q&A over the report.
 
-Built with **LangChain**, **Tavily**, and **Streamlit**, with automatic multi-provider LLM fail-over so a single rate limit never breaks a run, and a built-in **login / account system** so every user gets their own private research history.
-
-Try: https://multi-agent-research-system-using-28d2.onrender.com/
-
----
+Built with Python, LangChain, Tavily, and Streamlit, with model failover across Groq, OpenRouter, and Cohere.
 
 ## 📌 Overview
 
-ResearchScribe is a multi-agent pipeline. Sign in, enter a topic; each agent handles one stage and hands its output to the next:
+Enter a research topic and ResearchScribe runs these stages:
 
-| # | Agent | Role | Tool | Default Model |
-|---|-------|------|------|---------------|
-| 01 | **Search Agent** | Finds recent, reliable web sources | Tavily search | Ministral 14B (Mistral AI) |
-| 02 | **Reader Agent** | Scrapes the most relevant page for deep content | BeautifulSoup scraper | GPT-OSS-120B (Groq) |
-| 03 | **Writer** | Drafts a structured report (Introduction, Key Findings, Conclusion, Sources) | LangChain chain | GPT-OSS-120B (OpenRouter) |
-| 04 | **Critic** | Scores the report out of 10 with strengths, improvements, and a verdict | LangChain chain | Command A+ (Cohere) |
+| # | Agent / stage | Purpose | Tool | Preferred model | Fallback |
+|---|---|---|---|---|---|
+| 01 | Search Agent | Finds current, relevant web sources | Tavily search | GPT-OSS-20B (Groq) | Qwen3.8-27B (Groq) |
+| 02 | Reader Agent | Scrapes the most relevant page for details | Requests and BeautifulSoup | GPT-OSS-120B (Groq) | GPT-OSS-20B (Groq) |
+| 03 | Writer | Produces a structured research report | LangChain prompt chain | GPT-OSS-120B (OpenRouter) | GPT-OSS-20B (OpenRouter) |
+| 04 | Critic | Scores the report and lists strengths and improvements | LangChain prompt chain | Command A Plus (Cohere) | None configured |
+| 05 | Image curation | Finds and verifies images related to the report | Tavily and image checks | — | Best effort; report remains available if image retrieval fails |
+
+The search, reader, writer, and critic models can be changed through role chains in `llm_failsafe.py` or environment overrides.
 
 ## ✨ Features
 
-- **End-to-End Multi-Agent Architecture:** Four specialized agents handle search, reading, report writing, and critique.
-- **LLM Failover:** Uses model failover to keep runs working when one provider fails.
-- **Automated Web Search:** Finds relevant, current sources for each topic using Tavily API.
-- **Deep Content Extraction:** Scrapes selected pages using BeautifulSoup for detailed information.
-- **AI-Powered Report Generation:** Automatically generates structured research reports.
-- **Quality Review:** Critiques each report and gives it a score.
-- **Interactive UI:** Streamlit-based user interface for easy interaction.
-- **Pipeline Orchestration:** Seamless coordination of multiple agents
+- Streamlit interface with per-stage progress and elapsed times
+- Login and account creation with per-user research history
+- Persistent history in Turso when configured, or local SQLite for development
+- Automatic model failover after provider errors such as rate limits or timeouts
+- Suggested research topics when opening the app
+- Related image curation with source links
+- PDF report download
+- Multimodal report indexing for follow-up Q&A over report text, tables, and visuals
+- Web search for follow-up questions when the report does not contain the answer
+- Command-line research pipeline and model-provider status check
 
-  
 ## 🏗️ Architecture
 
+```mermaid
+flowchart LR
+    U[User] --> UI[Streamlit app.py]
+    UI -->|sign in / load history| AUTH[auth.py]
+    AUTH --> DB[(Turso or local SQLite)]
+    UI -->|research topic| SEARCH[Search agent]
+
+    subgraph RESEARCH[Research pipeline]
+        SEARCH -->|web_search| TAVILY[Tavily Search]
+        TAVILY -->|results and URLs| READ[Reader agent]
+        READ -->|scrape_url| SCRAPE[Requests + BeautifulSoup]
+        SCRAPE -->|page content| WRITE[Writer chain]
+        SEARCH -->|search results| WRITE
+        WRITE -->|draft report| CRITIC[Critic chain]
+    end
+
+    SEARCH -. role model chain .-> FAILSAFE[llm_failsafe.py]
+    READ -. role model chain .-> FAILSAFE
+    WRITE -. role model chain .-> FAILSAFE
+    CRITIC -. role model chain .-> FAILSAFE
+    FAILSAFE --> PROVIDERS[Groq / OpenRouter / Cohere]
+
+    CRITIC --> RESULT[Report + critic review]
+    RESULT --> IMAGES[Image curation via res_with_img.py]
+    IMAGES --> PDF[Report with related images / PDF export]
+    PDF --> UI
+    UI -->|save and reload runs| AUTH
+
+    UI -->|optional report Q&A| RAG[rag_assistant.py]
+    PDF -->|index report text, tables, visuals| RAG
+    RAG -->|visual descriptions| VISION[Cohere vision model]
+    RAG -->|embeddings| EMBED[Cohere embeddings]
+    RAG -->|answer / web fallback| QA[NVIDIA model + Tavily]
+    QA --> UI
 ```
-┌─────────────────────────────┐
-│ Input: Research topic       │
-└──────────────┬──────────────┘
-               ▼
-┌─────────────────────────────┐      ┌──────────────────────────┐
-│ Search Agent                │─────▶│ Tavily web search        │
-│                             │◀─────│ Live web results         │
-└──────────────┬──────────────┘      └──────────────────────────┘
-               ▼
-       Save search results
-               │
-               ▼
-┌─────────────────────────────┐      ┌──────────────────────────┐
-│ Reader Agent                │─────▶│ scrape_url               │
-│                             │◀─────│ BeautifulSoup extraction │
-└──────────────┬──────────────┘      └──────────────────────────┘
-               ▼
-       Save scraped content
-               │_____________________________________
-               |                                    |
-               ▼                                    ▼
-┌─────────────────────────────┐            ┌─────────────────────────────┐ 
-│ Writer Chain                │            │ Critic Chain                │     
-└──────────────┬──────────────┘            └──────────────┬──────────────┘
-               |                                          |
-               ▼                                          |
-┌───────────────────────────────┐                         |
-│ Output                        │<-------------------------
-│ (Final report + critic review)│
-└───────────────────────────────┘
-```
+
+`llm_failsafe.py` tries each role's preferred model first and moves through its configured fallback chain when a provider call fails. The report Q&A path is optional and runs after a report is available; it indexes the report for follow-up questions and can search the web when the report does not contain an answer.
 
 ## 📁 Project Structure
 
-```
+```text
 .
-├── app.py            # Streamlit UI (login gate, progress, history, report download)
-├── auth.py           # Authentication: users DB, login/sign-up page, logout dialog
-├── pipeline.py       # Orchestrates the 4-step pipeline (CLI entry point)
-├── agents.py         # Search/Reader agents, Writer & Critic chains, prompts
-├── tools.py          # web_search (Tavily) and scrape_url (BeautifulSoup) tools
-├── llm_failsafe.py   # Multi-provider model fail-over and role chains
-├── users.db          # SQLite user accounts (auto-created if missing; do NOT commit)
-├── history/          # Per-user research history, user_<id>.json (auto-created; do NOT commit)
-├── ICON.png          # Project icon
-├── requirements.txt
-├── .env
+├── app.py            # Streamlit interface and research workflow
+├── agents.py         # Search and reader agents, writer and critic chains
+├── auth.py           # Login, accounts, and research-history storage
+├── llm_failsafe.py   # Model providers, role chains, and failover
+├── pipeline.py       # Command-line pipeline entry point
+├── rag_assistant.py  # Report indexing and follow-up Q&A
+├── res_with_img.py   # Image curation and Markdown/PDF report helpers
+├── tools.py          # Tavily web search and page scraping tools
+├── ICON.png          # Application icon
+├── requirements.txt  # Python dependencies
 └── README.md
 ```
+
+Runtime data such as `users.db`, `history/`, and `research_history.json` may be created by the app. Keep user data and API credentials out of source control.
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-- Python 3.10+
-- Streamlit 1.37+ (required for the logout confirmation dialog)
-- A [Tavily](https://tavily.com) API key (required for search)
-- LLM Providers:
-      * Mistral API Key
-      * Groq API Key
-      * Openrouter API Key
-      * Cohere API Key
-- Optional: You can use at least one LLM Providers if you desire (OpenAI, Anthropic, Gemini, etc).
+
+- Python 3.10 or newer
+- A Tavily API key for web search
+- At least one configured LLM provider key for the research pipeline
+- For report Q&A: Cohere, NVIDIA, and Tavily API keys
 
 ### Installation
 
 ```bash
-git clone https://github.com/<your-username>/<your-repo>.git
-cd <your-repo>
+git clone https://github.com/SDEYHAX91/ResearchScribe---Multi-Agentic-Research-System.git
+cd ResearchScribe---Multi-Agentic-Research-System
 
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+python -m venv .venv
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+# macOS / Linux
+# source .venv/bin/activate
+
 pip install -r requirements.txt
 ```
 
 ### Configuration
 
+Create a `.env` file in the project root and add the keys for the providers and features you plan to use:
+
 ```env
-TAVILY_API_KEY=your_key
+# Search and page research
+TAVILY_API_KEY=
 
-# Add the providers you want to use (those without a key are skipped automatically)
-GROQ_API_KEY=your_key
-OPENROUTER_API_KEY=your_key
-MISTRAL_API_KEY=your_key
-COHERE_API_KEY=your_key
+# Research agents: add one or more provider keys
+GROQ_API_KEY=
+OPENROUTER_API_KEY=
+COHERE_API_KEY=
 
-# Account and History stored in Turso Database. For that, add these below to the .env file
-TURSO_AUTH_TOKEN
-TURSO_DATABASE_URL
+# Optional: remote account and research-history storage
+TURSO_DATABASE_URL=
+TURSO_AUTH_TOKEN=
+
+# Optional: local SQLite database path
+AUTH_DB_PATH=users.db
+
+# Report Q&A uses NVIDIA and Cohere in addition to Tavily
+NVIDIA_API_KEY=
 ```
 
-> ⚠️ Never commit the `.env` file, `users.db`, or the `history/` folder. Add them to `.gitignore`:
-> ```
-> .env
-> users.db
-> history/
-> research_history.json
-> ```
+Never commit `.env`, API keys, local database files, or private research history. On Render, set secrets in the service's Environment settings. For hosted persistent accounts and history, configure both `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`; otherwise local SQLite is used and may be ephemeral on the hosting provider.
 
-### Run
+### Run the Streamlit app
 
-**Web app**
 ```bash
 streamlit run app.py
 ```
 
-On first launch, open the **✨ Create Account** tab to register, then sign in from the **🔑 Login** tab. `users.db` is created automatically.
+Create an account in the app, sign in, and enter a topic to start research.
 
-**Command line**
+### Run from the command line
+
 ```bash
 python pipeline.py
 ```
 
-**Test model providers**
+### Check configured model providers
+
 ```bash
 python llm_failsafe.py
 ```
 
-## 🔐 Authentication
-
-- Passwords are hashed with **PBKDF2-HMAC-SHA256** (200,000 rounds) using a unique random salt per user; plain-text passwords are never stored.
-- Emails are unique and stored lowercase; passwords must be 8–128 characters.
-- Login failures return one generic message ("Invalid email or password") so account existence isn't revealed.
-- History is stored per account in `history/user_<id>.json`. If you are upgrading from the pre-login version, the old shared `research_history.json` is migrated to the first account (id 1) the first time it loads.
-- Sessions live in Streamlit's session state, so a browser refresh signs you out.
 
 ## ☁️ Deploying on Render
 
-Create a **Web Service** from your GitHub repo with:
+Create a **Web Service** connected to this repository and use the repository root as the Root Directory (leave the field blank for the root). Use:
 
-| Setting | Value |
-|---------|-------|
-| Build Command | `pip install -r requirements.txt` |
-| Start Command | `streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true` |
-
-Then add your API keys (`TAVILY_API_KEY`, `GROQ_API_KEY`, …) under **Environment** — don't commit `.env`.
-
-> ⚠️ **Render's disk is ephemeral.** Without a persistent disk, `users.db` and `history/` are wiped on every deploy or restart, so accounts and saved reports disappear.
-> To keep accounts, attach a **Persistent Disk** (paid plans), mount it at e.g. `/var/data`, and set `AUTH_DB_PATH=/var/data/users.db`.
-> Note: `history/` is currently stored next to `app.py` and is not covered by `AUTH_DB_PATH`.
-
-## ⚙️ Customizing Models
-
-Edit `ROLE_CHAINS` in `llm_failsafe.py`, or override a role from `.env` using `provider:model` pairs (comma-separated, first = preferred):
-
-```env
-LLM_CHAIN_WRITER=cohere:command-a-plus-05-2026,groq:openai/gpt-oss-120b
+```text
+Build Command: pip install -r requirements.txt
+Start Command: streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
 ```
 
-Supported overrides: `LLM_CHAIN_SEARCH`, `LLM_CHAIN_READER`, `LLM_CHAIN_WRITER`, `LLM_CHAIN_CRITIC`.
+Add the required API keys and any Turso settings under the service's Environment settings. Do not commit `.env`.
+## ⚙️ Customizing Models
+
+The default role chains are in `ROLE_CHAINS` in `llm_failsafe.py`. A role can also be overridden with a comma-separated environment variable; the first model is preferred and later models are fallbacks.
+
+For example:
+
+```env
+LLM_CHAIN_SEARCH=groq:openai/gpt-oss-20b,groq:qwen/qwen3.8-27b
+LLM_CHAIN_WRITER=openrouter:openai/gpt-oss-120b,openrouter:openai/gpt-oss-20b
+```
+
+Supported role overrides are `LLM_CHAIN_SEARCH`, `LLM_CHAIN_READER`, `LLM_CHAIN_WRITER`, and `LLM_CHAIN_CRITIC`.
 
 ## 🛠️ Tech Stack
 
-Python — application logic
-Streamlit — web interface
-LangChain — agent and model orchestration
-Tavily — web search
-BeautifulSoup — page scraping
-Mistral, Groq, OpenRouter, Cohere — language model providers
-Turso / SQLite — accounts and research history storage
+Python · Streamlit · LangChain · Tavily · Requests · BeautifulSoup · Groq · OpenRouter · Cohere · NVIDIA AI Endpoints · Turso / SQLite
 
 ## 🗺️ Roadmap
 
 - [ ] Let the Reader agent scrape multiple sources
-- [ ] Revision loop: Writer improves the report from Critic feedback
-- [ ] Export to PDF / DOCX
-- [ ] Fail-over for Writer and Critic roles
-- [ ] Persistent login across browser refreshes (cookie-based session)
-- [ ] Configurable history location / hosted database for deployment
+- [ ] Add a revision loop so the Writer can improve a report using Critic feedback
+- [ ] Support DOCX export
+- [ ] Add configured fallback models for the Critic role
 
 ## 🤝 Contributing
 
-Contributions are welcome. Fork the repo, create a feature branch, and open a pull request.
+Contributions are welcome. Fork the repository, create a feature branch, and open a pull request.
 
-## Updates So Far
-
-07/12/2026 - Updated the critic chain (replaced Nemotron Super to Command A+ from Cohere since Ollama cloud models are not free)
